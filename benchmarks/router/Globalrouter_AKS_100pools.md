@@ -10,11 +10,11 @@ Dynamo's Global Router routed 100 simulated pools across five Azure regions with
 - **At saturation, sessions move and spill.** At 1.2 conversations per slot the fleet hit its ceiling of about 1,250 completed requests a second, set by the simulators' CPU. Sessions then moved on 18–31 of every 100 follow-ups, cache hits fell to 60%, and spill piled onto DynamoTestCluster's 3 pools at up to 223% of their slots.
 - **The herding reported earlier was a simulator bug.** fake-sglang counted its evictable prefix cache as used KV, so an idle pool looked half full to the Global Frontend. With that fixed, the same 0.8 load ran at 0–0.2 moves per 100 follow-ups and 78% cache hits, against 52–83 moves and 34–43% before.
 
-To raise upstream: one Global Frontend bug (the affinity store can't recover once its connections drop), the fake-sglang fix, and a request for load metrics (#20204). Behaviour at saturation is worth a design note rather than a bug.
+To raise upstream: one Global Frontend bug (the affinity store can't recover once its connections drop), the fake-sglang fix, and a request for load metrics ([#20204](https://github.com/ai-dynamo/dynamo/issues/20204)). Behaviour at saturation is worth a design note rather than a bug.
 
 ## Architecture
 
-> _Diagram: Test fleet as of 2026-12-09 · 5 AKS clusters, 100 pools, 8 Global Frontend replicas (see the shared doc)._
+![Test fleet as of 2026-12-09 · 5 AKS clusters, 100 pools, 8 Global Frontend replicas](global-router-fleet.png)
 
 In the diagram, solid blue arrows carry requests, dashed lines carry load reports, and dotted lines carry discovery registrations. VNet peering joins Dyn-Bench, East US, Australia East and Southeast Asia. DynamoTestCluster is reached over the internet.
 
@@ -47,7 +47,7 @@ A pool's slots are min(prefill, decode) workers × 32. That's how the Global Fro
 - The image is `dynamo-fake-sglang:dyn20261204-fs4360e3e-shim1-kvfix`: the Dynamo 1.8 nightly planner image plus blake3, four API shims, and a fix so reported KV use leaves out the evictable prefix cache (finding 1).
 - A worker under load uses 0.1–0.2 vCPU, so a standard pool needs about 0.8 vCPU of requests.
 
-**Global Frontend.** Each replica runs `dynamo-global-frontend:capfix`, built from `main` plus #20247:
+**Global Frontend.** Each replica runs `dynamo-global-frontend:capfix`, built from `main` plus [#20247](https://github.com/ai-dynamo/dynamo/pull/20247):
 
 - `--router-policy=affinity` with the default `--headroom-factor 2`, and `--region` set to its cluster.
 - Relay push mode: every PoolRelay pushes its pool's load to each replica's relay-view port (50051) through that replica's own public LoadBalancer.
@@ -70,14 +70,6 @@ Each new cluster is set up the same way, with workarounds for four Azure obstacl
 | Internal LoadBalancers fail | A cluster identity needs Network Contributor on its own VNet to create one, and our account can't assign roles. | Pool Frontends and Global Frontend relay ports use public LoadBalancers. Their allowlists hold the five clusters' egress IPs plus the local VNet and pod ranges. |
 | Policy attaches an empty network security group to new subnets | Blocks all inbound internet traffic. In Southeast Asia it was attached hours after the cluster came up, breaking cross-region traffic mid-test. | Rule `allow-global-router-regions` on each new subnet's group: TCP 50051 and 8000 from the five egress IPs |
 | In-cluster callers keep pod source IPs | A pod calling its own cluster's LoadBalancer IP goes through kube-proxy, not Azure, with its pod IP as the source. | Allowlists include the VNet and pod ranges |
-
-| Cluster | Egress IP (allowlisted everywhere) |
-| --- | --- |
-| Dyn-Bench | 102.133.136.170 |
-| DynamoTestCluster | 70.156.184.182 |
-| East US | 57.152.99.8 |
-| Australia East | 20.92.173.189 |
-| Southeast Asia | 20.184.59.140 |
 
 ## Load test method
 
@@ -172,7 +164,7 @@ One Global Frontend bug is ready to file, plus a simulator fix and a metrics req
 | --- | --- | --- | --- | --- |
 | 1 | Bug, fake-sglang | The simulator counts its evictable prefix cache as used KV | An idle prefill worker with 3.97M cached tokens reported 99.99% KV used | Fixed locally; patch ready for upstream |
 | 2 | Bug, Global Frontend | DynamoDB affinity can't recover under load once its connections drop | A replica failed every store probe for 10+ minutes while the store answered in 1–2 ms | Draft ready |
-| 3 | Feature | Export the per-pool load and region round trips that routing uses | Finding 1 took a custom gRPC client reading the Relays to diagnose | Comment on #20204 |
+| 3 | Feature | Export the per-pool load and region round trips that routing uses | Finding 1 took a custom gRPC client reading the Relays to diagnose | Comment on [#20204](https://github.com/ai-dynamo/dynamo/issues/20204) |
 | 4 | Design note | Forced moves and converging spill at saturation | 18–31 moves per 100 follow-ups at 1.2 load; DynamoTestCluster at 223% | For discussion |
 | — | Withdrawn | Affinity herding and churn | Gone with the simulator fixed | Don't file |
 
@@ -182,7 +174,7 @@ One Global Frontend bug is ready to file, plus a simulator fix and a metrics req
 - Under load the Global Frontend scales KV use by in-flight over generating requests, so a busy pool soon read over 60%. At the default headroom factor 2, its sessions then moved to any pool under 20%.
 - Only recently restarted pools, with near-empty caches, read under 20%. They drew sessions from every replica at once, which looked like herding, and from far regions, which looked like a spill-order bug.
 
-The fix counts only blocks that requests hold, which as far as we know matches SGLang's own `num_used_tokens`. Same load, same fleet, before and after:
+The fix counts only blocks that requests hold, which matches how SGLang computes `num_used_tokens` (`pool_stats_observer.py`, `_get_token_info`). Same load, same fleet, before and after:
 
 | Run (0.8 per slot) | Simulator | Moves per 100 follow-ups | Cache hit | Pools over 100% at some point | Served in entry region |
 | --- | --- | --- | --- | --- | --- |
@@ -198,7 +190,7 @@ Emptying Dyn-Bench's prefill caches had the same effect on the old image: Dyn-Be
 - Pointing the endpoint at the Service ClusterIP took DNS out of the path: store errors fell from about 2,700 to 7 and the cache hit rate rose from 44% to 81% on the same workload. All runs in this doc use the ClusterIP.
 - Real DynamoDB adds a TLS handshake to every new connection, so the same may happen there; that wasn't measured.
 
-**3. Load visibility.** The Global Frontend exposes no per-pool load or measured region round trips. Finding 1 was found only by reading each Relay's load windows with a custom gRPC client (`relay-grpc/kv_summary.py`). The per-pool occupancy metrics proposed in #20204, plus round-trip gauges, would have shown idle pools reading 50% directly.
+**3. Load visibility.** The Global Frontend exposes no per-pool load or measured region round trips. Finding 1 was found only by reading each Relay's load windows with a custom gRPC client (`relay-grpc/kv_summary.py`). The per-pool occupancy metrics proposed in [#20204](https://github.com/ai-dynamo/dynamo/issues/20204), plus round-trip gauges, would have shown idle pools reading 50% directly.
 
 **4. Behaviour at saturation.** Two effects appear once the fleet is full. Both runs that showed them were CPU-bound, so their size is uncertain.
 
@@ -209,7 +201,7 @@ A move rule with an absolute margin, or a minimum number of turns between moves,
 
 **What works.** No run below saturation failed a request. The Global Frontend's overhead stayed under 7 ms per request, and sessions stayed on their pool.
 
-Issue draft: `writeup/issues/8-affinity-store-cold-connection-budget.md` (2). Simulator patch: `fake-fleet/fake-sglang-kv-usage-excludes-evictable.patch` (1). Both are under `~/dyn-bench-rig/global-router/`. Draft 9 (herding) is withdrawn.
+The issue for finding 2 is drafted, and the simulator fix for finding 1 is ready to send upstream as a fake-sglang pull request. The herding issue drafted earlier is withdrawn.
 
 ## Caveats and next steps
 
@@ -217,7 +209,7 @@ The workers are simulated and the affinity store is a local stand-in, so absolut
 
 - **Simulated workers.** fake-sglang models H200 timing and a prefix cache on CPU. Its decode workers wait at most 30 s for prefill's KV, then fail the request in-stream with a 504 after an HTTP 200. Its KV reports were wrong before the fix in finding 1.
 - **CPU sets the ceiling.** The simulators' CPU use grows with load. At 1.2 conversations per slot, the new regions' nodes ran at 56–100% mean CPU even with 8 nodes. The fleet saturated near 1,250 completed requests a second, below its simulated GPU capacity, so occupancy jumped from about 65% to 100% too fast to test herding in between.
-- **DynamoDB Local saturates on busy nodes.** East US logged 12,802 store errors in high-1.2-kvfix and 1,589 in high-1.2-hr. A managed store, DynamoDB or Cosmos DB (#20251), would remove this.
+- **DynamoDB Local saturates on busy nodes.** East US logged 12,802 store errors in high-1.2-kvfix and 1,589 in high-1.2-hr. A managed store, DynamoDB or Cosmos DB ([#20251](https://github.com/ai-dynamo/dynamo/issues/20251)), would remove this.
 - **The store endpoint is a workaround.** Every region's Global Frontends reach DynamoDB Local by Service ClusterIP instead of its DNS name (finding 2).
 - **One GDS replica.** Discovery is a single in-memory GDS in Dyn-Bench: a single point of failure for the whole fleet, and not tested here.
 - **Coarse occupancy.** In-flight counts are sampled every 15 s, so short peaks can be missed. A slot count doesn't capture prefill queueing.
@@ -225,13 +217,13 @@ The workers are simulated and the affinity store is a local stand-in, so absolut
 
 Next steps:
 
-- File finding 2, send the fake-sglang patch upstream, and comment on #20204 asking for load and round-trip metrics.
+- File finding 2, send the fake-sglang patch upstream, and comment on [#20204](https://github.com/ai-dynamo/dynamo/issues/20204) asking for load and round-trip metrics.
 - Test the 60–100% occupancy range on a fleet limited by its simulated GPUs rather than CPU, or on real GPUs.
 - Repeat the saturation runs with a managed affinity store.
 
 ## Reproducing it
 
-The scripts, manifests and raw data are kept under `~/dyn-bench-rig/global-router/fake-fleet/` on the rig workstation.
+The scripts, manifests and raw data are kept with the test rig. Paths below are relative to its `fake-fleet/` directory.
 
 | Script | What it does |
 | --- | --- |
@@ -250,16 +242,3 @@ The scripts, manifests and raw data are kept under `~/dyn-bench-rig/global-route
 | `fake-sglang-kv-usage-excludes-evictable.patch` | The simulator fix and its regression test; `image-kvfix/` holds the patched source and Dockerfile |
 
 Raw data for every run, including the superseded ones, is in `multi-region/runs/`, with each run's `analysis.txt` beside the four runs above; earlier analyses are in `multi-region/analysis*.txt`. Region manifests are in `regions/`.
-
-**Running cost.** Still running:
-
-- 12 `D8`-series CPU nodes in the three new clusters;
-- about 75 public IPs;
-- the H100 node in Dyn-Bench, at about $100 an hour.
-
-**Teardown:**
-
-1. Delete the resource groups `dynamo-gr-eastus`, `dynamo-gr-australiaeast` and `dynamo-gr-southeastasia`.
-2. Delete the peerings `to-gr-eastus`, `to-gr-australiaeast` and `to-gr-southeastasia` on Dyn-Bench's VNet.
-3. Remove the fake pools, Relays, Global Frontends, GDS and DynamoDB Local from namespace `gr-test` on Dyn-Bench and DynamoTestCluster.
-4. Follow `~/dyn-bench-rig/RESTORE-NOTES.txt` to restore Dyn-Bench's other workloads and stop the H100 node.
